@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const express = require('express');
 const { WebSocketServer } = require('ws');
-const { startTunnel } = require('./lib/tunnel');
+const { keepLink } = require('./lib/link');
 
 // ---------------------------------------------------------------- argumentos
 function parseArgs(argv) {
@@ -42,7 +42,7 @@ const state = {
     gen: 0,            // geracao atual (muda a cada restart do recorder)
     mime: '',
   },
-  publicUrl: null,
+  link: { status: opts.tunnel === 'none' ? 'local' : 'opening', url: null },
 };
 
 const send = (ws, obj) => {
@@ -60,6 +60,14 @@ function broadcastViewers() {
   send(state.host, { t: 'viewers', list });
   const payload = { t: 'count', n: list.length };
   for (const v of state.viewers.values()) send(v.ws, payload);
+}
+
+const localViewUrl = () => `http://localhost:${opts.port}/j/${VIEW_TOKEN}`;
+
+// O que o painel precisa saber sobre o link dos convidados.
+function linkInfo() {
+  const { status, url } = state.link;
+  return { status, viewUrl: status === 'local' ? localViewUrl() : url && `${url}/j/${VIEW_TOKEN}` };
 }
 
 // Pede ao host para (re)iniciar o MediaRecorder. `restart` indica que ja havia
@@ -80,8 +88,8 @@ function stopRelayIfIdle() {
 // ----------------------------------------------------------------------- app
 const app = express();
 app.disable('x-powered-by');
-app.use('/static/js', express.static(path.join(__dirname, 'public', 'js'), { maxAge: '1h' }));
-app.use('/static/css', express.static(path.join(__dirname, 'public', 'css'), { maxAge: '1h' }));
+app.use('/static/js', express.static(path.join(__dirname, 'public', 'js'), { maxAge: 0 }));
+app.use('/static/css', express.static(path.join(__dirname, 'public', 'css'), { maxAge: 0 }));
 
 const sendPage = (res, file) => res.sendFile(path.join(__dirname, 'public', file));
 
@@ -106,12 +114,7 @@ app.get('/', (req, res) => res.redirect(`/j/${VIEW_TOKEN}`));
 
 app.get('/api/session', (req, res) => {
   if (req.query.k !== HOST_TOKEN) return res.status(403).json({ error: 'forbidden' });
-  const local = `http://localhost:${opts.port}/j/${VIEW_TOKEN}`;
-  res.json({
-    viewUrl: state.publicUrl ? `${state.publicUrl}/j/${VIEW_TOKEN}` : local,
-    localUrl: local,
-    tunnel: Boolean(state.publicUrl),
-  });
+  return res.json(linkInfo());
 });
 
 app.use((req, res) => {
@@ -141,6 +144,7 @@ function attachHost(ws, name) {
   ws.on('pong', () => { ws.isAlive = true; });
 
   send(ws, { t: 'joined', role: 'host' });
+  send(ws, { t: 'link', ...linkInfo() });
   broadcastViewers();
   for (const v of state.viewers.values()) send(v.ws, { t: 'host-online' });
   // Se alguem ja estava assistindo pelo relay, a nova aba precisa retomar a
@@ -233,6 +237,10 @@ function attachViewer(ws, name) {
         requestRelay(state.relay.active);
         broadcastViewers();
         break;
+      case 'relay-restart':
+        // O player deste espectador quebrou ou ficou sem imagem.
+        if (viewer.relay) requestRelay(true);
+        break;
       case 'relay-off':
         if (!viewer.relay) break;
         viewer.relay = false;
@@ -273,20 +281,6 @@ const heartbeat = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeat));
 
 // --------------------------------------------------------------------- start
-// O DNS do quick tunnel leva alguns segundos para propagar. Sem esta espera o
-// link e impresso antes de funcionar, e o convidado ve um erro de DNS.
-async function waitForPublicUrl(url, timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url, { redirect: 'manual' });
-      if (res.status < 500) return true;
-    } catch { /* ainda propagando */ }
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-  return false;
-}
-
 function openBrowser(url) {
   try {
     if (process.platform === 'win32') {
@@ -299,50 +293,82 @@ function openBrowser(url) {
   } catch { /* abrir o navegador e opcional */ }
 }
 
-let tunnel = null;
+let link = null;
 
-server.listen(opts.port, async () => {
+const LINE = '==================================================';
+
+function onLinkChange(next) {
+  const before = state.link.status;
+  state.link = next;
+  send(state.host, { t: 'link', ...linkInfo() });
+  if (next.status === before) return;
+
+  switch (next.status) {
+    case 'opening':
+      log('abrindo tunel publico...');
+      break;
+    case 'waiting':
+      log('ativando o link publico (pode levar ate uns 10 minutos)...');
+      log('ainda NAO envie nada: o link aparece aqui quando estiver funcionando.');
+      break;
+    case 'ready':
+      log('');
+      log(LINE);
+      log('  LINK NO AR - pode enviar para os convidados:');
+      log(`  Link p/ convidados: ${linkInfo().viewUrl}`);
+      if (next.provider === 'localtunnel') {
+        log('  (localtunnel pede uma senha na primeira visita: e o seu IP publico,');
+        log('   consulte em https://ipv4.icanhazip.com)');
+      }
+      log(LINE);
+      log('');
+      break;
+    case 'down':
+      log('o link parou de responder; tentando recuperar...');
+      break;
+    case 'failed':
+      log('sem link publico por enquanto; vou tentar de novo sozinho.');
+      break;
+    default:
+      break;
+  }
+}
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    log(`\nA porta ${opts.port} ja esta em uso: o Share Screen provavelmente ja esta aberto em outra janela.`);
+    log('Use aquela janela, ou feche-a antes de abrir de novo.');
+  } else {
+    log(`\nerro no servidor: ${err.message}`);
+  }
+  process.exit(1);
+});
+// O WebSocketServer repassa os erros do servidor HTTP; quem trata e o de cima.
+wss.on('error', () => {});
+
+server.listen(opts.port, () => {
   const hostUrl = `http://localhost:${opts.port}/h/${HOST_TOKEN}`;
 
-  if (opts.tunnel !== 'none') {
-    log('\nabrindo tunel publico...');
-    try {
-      tunnel = await startTunnel(opts.port, opts.tunnel, log);
-      state.publicUrl = tunnel.url;
-    } catch (err) {
-      log(`nao consegui abrir o tunel: ${err.message}`);
-      log('seguindo apenas em rede local (use --no-tunnel para pular esta etapa)');
-    }
-  }
-
-  const viewUrl = state.publicUrl
-    ? `${state.publicUrl}/j/${VIEW_TOKEN}`
-    : `http://localhost:${opts.port}/j/${VIEW_TOKEN}`;
-
-  let ready = true;
-  if (state.publicUrl) {
-    log('validando o link publico...');
-    ready = await waitForPublicUrl(viewUrl);
-  }
-
   log('');
-  log('==================================================');
-  log('  SHARE SCREEN no ar');
-  log('==================================================');
+  log(LINE);
+  log('  SHARE SCREEN - deixe esta janela aberta');
+  log(LINE);
   log(`  Seu painel (host):  ${hostUrl}`);
-  log(`  Link p/ convidados: ${viewUrl}`);
-  if (!ready) {
-    log('  (o DNS deste endereco ainda esta propagando; se der erro,');
-    log('   peca para tentar de novo em alguns segundos)');
-  }
-  if (tunnel && tunnel.provider === 'localtunnel') {
-    log('  (localtunnel pede uma senha na primeira visita: e o seu IP publico,');
-    log('   consulte em https://ipv4.icanhazip.com)');
-  }
-  log('==================================================');
-  log('');
+  if (opts.tunnel === 'none') log(`  Link p/ convidados: ${localViewUrl()}`);
+  log(LINE);
   log('Ctrl+C encerra a transmissao e fecha o tunel.');
   log('');
+
+  if (opts.tunnel !== 'none') {
+    log('abrindo tunel publico...');
+    link = keepLink({
+      port: opts.port,
+      provider: opts.tunnel,
+      path: `/j/${VIEW_TOKEN}`,
+      log,
+      onChange: onLinkChange,
+    });
+  }
 
   if (opts.open) openBrowser(hostUrl);
 });
@@ -350,7 +376,7 @@ server.listen(opts.port, async () => {
 function shutdown() {
   log('\nencerrando...');
   clearInterval(heartbeat);
-  if (tunnel) { try { tunnel.stop(); } catch { /* ja morreu */ } }
+  if (link) { try { link.stop(); } catch { /* ja morreu */ } }
   for (const ws of wss.clients) ws.close(1001, 'servidor encerrado');
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();

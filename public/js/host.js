@@ -42,6 +42,7 @@
   let micNode = null;
   let recorder = null;
   let relayWanted = false;
+  let steady = null;          // copia da tela com quadros constantes (relay)
 
   // ------------------------------------------------------------- sinalizacao
   const conn = SS.connect({
@@ -110,6 +111,9 @@
       case 'relay-stop':
         relayWanted = false;
         stopRecorder();
+        break;
+      case 'link':
+        renderLink(msg);
         break;
       case 'chat':
         chat.line(msg.name, msg.text);
@@ -351,6 +355,60 @@
     return RELAY_MIMES.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
   }
 
+  // Tela parada nao gera quadros novos, e sem quadros o player do relay trava: o
+  // convidado seguia vendo a imagem antiga mesmo depois de a tela mudar. Aqui a
+  // imagem atual sai em ritmo constante, tenha mudado ou nao.
+  function steadyVideo(source) {
+    if (!window.MediaStreamTrackProcessor || !window.MediaStreamTrackGenerator) return null;
+    const input = source.clone();
+    const output = new MediaStreamTrackGenerator({ kind: 'video' });
+    const reader = new MediaStreamTrackProcessor({ track: input }).readable.getReader();
+    const writer = output.writable.getWriter();
+    // O painel costuma ficar em segundo plano, onde setInterval cai para 1x por
+    // segundo. O relogio de um Worker nao sofre esse freio.
+    const tickMs = Math.round(1000 / Math.min(Number(selFps.value) || 30, 30));
+    const workerUrl = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${tickMs})`]));
+    const clock = new Worker(workerUrl);
+    URL.revokeObjectURL(workerUrl);
+    // Passar pelo canvas e proposital: um VideoFrame copiado de outro herda a hora
+    // da captura original, e o gravador daria o mesmo horario a todas as copias.
+    const canvas = new OffscreenCanvas(2, 2);
+    const g = canvas.getContext('2d', { alpha: false });
+    let hasFrame = false;
+    let stopped = false;
+
+    clock.onmessage = () => {
+      if (stopped || !hasFrame || writer.desiredSize <= 0) return;
+      const frame = new VideoFrame(canvas, { timestamp: Math.round(performance.now() * 1000) });
+      writer.write(frame).catch(() => frame.close());
+    };
+
+    (async () => {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        if (stopped) { value.close(); return; }
+        const { displayWidth: w, displayHeight: h } = value;
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+        g.drawImage(value, 0, 0, w, h);
+        value.close();
+        hasFrame = true;
+      }
+    })().catch(() => { /* captura encerrada */ });
+
+    return {
+      track: output,
+      stop() {
+        stopped = true;
+        clock.terminate();
+        reader.cancel().catch(() => {});
+        writer.close().catch(() => {});
+        input.stop();
+        output.stop();
+      },
+    };
+  }
+
   function startRecorder() {
     if (!stream) return;
     stopRecorder();
@@ -365,19 +423,38 @@
     // geracao do fluxo (cabecalho WebM + keyframe).
     conn.send({ t: 'relay-start', mime: mimeType });
 
-    recorder = new MediaRecorder(stream, {
+    steady = steadyVideo(stream.getVideoTracks()[0]);
+    const source = steady ? new MediaStream([steady.track, ...stream.getAudioTracks()]) : stream;
+    const r = new MediaRecorder(source, {
       mimeType,
       videoBitsPerSecond: Math.min(targetBitrate(), 2_500_000),
       audioBitsPerSecond: 96_000,
+      // Depois de qualquer engasgo o player descarta tudo ate o proximo quadro
+      // completo; com um por segundo, a imagem volta rapido.
+      videoKeyFrameIntervalDuration: 1000,
     });
-    recorder.ondataavailable = async (ev) => {
-      if (!ev.data || !ev.data.size) return;
-      // Se o socket ja esta congestionado, descarta em vez de acumular atraso.
-      if (conn.bufferedAmount > 6 * 1024 * 1024) return;
-      conn.sendBinary(await ev.data.arrayBuffer());
+    recorder = r;
+    let congested = false;
+    r.ondataavailable = async (ev) => {
+      if (!ev.data || !ev.data.size || congested) return;
+      // Socket congestionado: pular um pedaco corromperia o video de todos, entao
+      // espera esvaziar e recomeca com uma gravacao nova.
+      if (conn.bufferedAmount > 6 * 1024 * 1024) {
+        congested = true;
+        const wait = setInterval(() => {
+          if (recorder !== r) { clearInterval(wait); return; }
+          if (conn.bufferedAmount > 512 * 1024) return;
+          clearInterval(wait);
+          startRecorder();
+        }, 500);
+        return;
+      }
+      const buf = await ev.data.arrayBuffer();
+      // Pedaco atrasado de uma gravacao ja trocada: enviar quebraria a nova.
+      if (recorder === r) conn.sendBinary(buf);
     };
-    recorder.onerror = () => stopRecorder();
-    recorder.start(250);
+    r.onerror = () => stopRecorder();
+    r.start(250);
   }
 
   function stopRecorder() {
@@ -386,6 +463,7 @@
     recorder = null;
     r.ondataavailable = null;
     try { if (r.state !== 'inactive') r.stop(); } catch { /* ja parado */ }
+    if (steady) { steady.stop(); steady = null; }
     conn.send({ t: 'relay-stopped' });
   }
 
@@ -442,14 +520,32 @@
   }, 2000);
 
   // -------------------------------------------------------------------- link
+  // O endereco publico pode levar minutos para existir no DNS. So libera a copia
+  // quando o servidor confirma que ele abre.
+  function renderLink(info) {
+    const status = info.status || (info.tunnel ? 'ready' : 'local');
+    const usable = status === 'ready' || status === 'local';
+    const texts = {
+      opening: ['criando o link…', 'Abrindo o túnel público…'],
+      waiting: ['ativando o link…', 'A Cloudflare ainda está ativando o endereço, o que pode levar até uns 10 minutos. Pode ir compartilhando a tela.'],
+      ready: [info.viewUrl, '✅ Link no ar: testado e pronto para enviar.'],
+      down: ['link fora do ar…', '⚠️ O link parou de responder. Tentando recuperar; não feche esta janela.'],
+      failed: ['sem link público', '❌ Não consegui abrir o túnel. Vou tentar de novo sozinho; confira sua internet.'],
+      local: [info.viewUrl, 'Sem túnel: este link só funciona neste computador.'],
+    };
+    const [value, hint] = texts[status] || texts.opening;
+    if (renderLink.lastUrl && status === 'ready' && renderLink.lastUrl !== info.viewUrl) {
+      SS.toast('O link mudou! Envie o novo para os convidados.', 8000);
+    }
+    if (status === 'ready') renderLink.lastUrl = info.viewUrl;
+    viewUrl.value = value;
+    linkHint.textContent = hint;
+    btnCopy.disabled = !usable;
+  }
+
   fetch(`/api/session?k=${encodeURIComponent(SS.token)}`)
     .then((r) => r.json())
-    .then((info) => {
-      viewUrl.value = info.viewUrl;
-      linkHint.textContent = info.tunnel
-        ? 'Link público: funciona para qualquer pessoa, em qualquer rede.'
-        : 'Túnel indisponível — este link só funciona nesta máquina/rede local.';
-    })
+    .then(renderLink)
     .catch(() => { viewUrl.value = 'erro ao obter o link'; });
 
   btnCopy.addEventListener('click', async () => {

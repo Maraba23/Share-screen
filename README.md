@@ -39,6 +39,11 @@ Link p/ convidados: https://algo-qualquer.trycloudflare.com/j/yyyyyyyy
 3. Mande o **link p/ convidados** para quem vai assistir.
 4. `Ctrl+C` no terminal encerra tudo e fecha o túnel.
 
+O endereço da Cloudflare às vezes leva até uns 10 minutos para existir no DNS (antes
+disso o convidado vê `DNS_PROBE_FINISHED_NXDOMAIN`). O painel só libera o botão
+**Copiar** depois de testar que o link abre. Deixe a janela do terminal aberta:
+fechar encerra o link, e cada execução gera um endereço novo.
+
 Na primeira execução o `cloudflared` (~40 MB) é baixado automaticamente para
 `~/.share-screen/`. Depois disso a inicialização é instantânea.
 
@@ -63,7 +68,7 @@ um clique duplo.
 
 Algumas redes (corporativas, alguns 4G/5G, VPNs) bloqueiam a conexão direta
 entre os dois computadores. Quando isso acontece, o espectador cai
-automaticamente para o **modo compatibilidade** depois de ~12 segundos: o vídeo
+automaticamente para o **modo compatibilidade** depois de ~8 segundos: o vídeo
 passa a ser transcodificado e repassado pelo próprio túnel.
 
 Funciona em qualquer rede, ao custo de ~1 segundo de atraso e um pouco de CPU

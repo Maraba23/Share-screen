@@ -17,7 +17,8 @@
   const nick = el('nick');
   const btnNick = el('btnNick');
 
-  const P2P_TIMEOUT = 12000; // sem imagem depois disso, tenta o modo relay
+  const P2P_TIMEOUT = 8000;    // sem imagem depois disso, tenta o modo relay
+  const RELAY_TIMEOUT = 8000;  // sem imagem no relay, pede um fluxo novo
 
   let pc = null;
   let signalChain = Promise.resolve(); // aplica os sinais em ordem
@@ -26,6 +27,11 @@
   let hostOnline = false;
   let gotMedia = false;
   let p2pTimer = null;
+  let relayTimer = null;
+  let lastRelayRestart = 0;
+  let relayRestartGap = 5000;
+  let relayEnd = 0;            // ate onde o video do relay ja chegou...
+  let relayEndAt = 0;          // ...e quando isso avancou pela ultima vez
 
   // Estado do modo relay (Media Source Extensions).
   let mediaSource = null;
@@ -41,7 +47,7 @@
     onJson: handleMessage,
     onBinary: onChunk,
     onOpen: () => {
-      SS.setStatus(hostOnline ? 'conectando…' : 'aguardando o host');
+      SS.setStatus('conectando…');
       // Reconectou: o servidor nos ve como alguem novo, entao e preciso pedir
       // o relay de novo para quem estava nesse modo.
       if (relayOn) conn.send({ t: 'relay-on' });
@@ -65,14 +71,12 @@
     switch (msg.t) {
       case 'joined':
         hostOnline = msg.hostOnline;
-        SS.setStatus(hostOnline ? 'conectando…' : 'aguardando o host');
-        if (hostOnline) armP2PTimeout();
+        SS.setStatus(hostOnline ? 'aguardando a transmissão' : 'aguardando o host');
         break;
       case 'host-online':
         hostOnline = true;
-        SS.setStatus('conectando…');
+        SS.setStatus('aguardando a transmissão');
         setPlaceholder('Aguardando a transmissão…', 'O host está online.');
-        armP2PTimeout();
         break;
       case 'host-offline':
         hostOnline = false;
@@ -107,17 +111,29 @@
     phText.textContent = text;
   }
 
+  // So conta como "assistindo" quando um quadro de verdade chegou. O evento
+  // `track` do WebRTC dispara antes de a conexao fechar: confiar nele deixava a
+  // tela preta e ainda cancelava a queda para o modo relay.
+  function onFrame() {
+    if (gotMedia || !video.videoWidth || (!pc && !relayOn)) return;
+    setMode(relayOn ? 'relay' : 'direto');
+    showVideo();
+  }
+  ['loadeddata', 'resize', 'playing'].forEach((ev) => video.addEventListener(ev, onFrame));
+
   function showVideo() {
     gotMedia = true;
     stage.classList.add('has-video');
     SS.setLive(true);
     SS.setStatus('assistindo', 'ok');
     clearTimeout(p2pTimer);
+    clearTimeout(relayTimer);
     video.play().catch(() => { /* autoplay bloqueado; o botao de som resolve */ });
   }
 
   function teardownMedia() {
     gotMedia = false;
+    clearTimeout(p2pTimer);
     stage.classList.remove('has-video');
     SS.setLive(false);
     closePc();
@@ -134,8 +150,7 @@
         video.srcObject = ev.streams[0];
         video.removeAttribute('src');
       }
-      setMode('direto');
-      showVideo();
+      video.play().catch(() => { /* autoplay bloqueado */ });
     };
     pc.onicecandidate = (ev) => {
       if (ev.candidate) conn.send({ t: 'signal', data: { candidate: ev.candidate } });
@@ -158,7 +173,18 @@
         if (data.sdp && data.sdp.type === 'offer') {
           // Oferta nova em cima de uma sessao ja negociada = o host recomecou
           // a transmitir; a conexao antiga nao serve mais.
-          if (pc && pc.currentRemoteDescription) closePc();
+          if (pc && pc.currentRemoteDescription) {
+            // Os candidatos ja guardados sao desta oferta nova: preserva.
+            const guardados = pendingCandidates.splice(0);
+            closePc();
+            pendingCandidates = guardados;
+          }
+          // Daqui em diante ha uma transmissao de verdade para esperar.
+          gotMedia = false;
+          stage.classList.remove('has-video');
+          SS.setStatus('conectando…');
+          setPlaceholder('Conectando…', 'Recebendo a tela do host.');
+          armP2PTimeout();
           const conexao = ensurePc();
           await conexao.setRemoteDescription(data.sdp);
           const answer = await conexao.createAnswer();
@@ -222,12 +248,15 @@
       conn.send({ t: 'relay-on' });
       setMode('relay');
       SS.setStatus('conectando (relay)…', 'warn');
+      setPlaceholder('Conectando em modo compatibilidade…', 'A imagem aparece em alguns segundos.');
     } else {
       conn.send({ t: 'relay-off' });
       stopRelayPlayback();
+      gotMedia = false;
+      stage.classList.remove('has-video');
+      SS.setLive(false);
       setMode('direto');
-      SS.setStatus('conectando…');
-      armP2PTimeout();
+      SS.setStatus('aguardando a transmissão');
     }
   }
 
@@ -236,11 +265,16 @@
   function startRelayPlayback(mime) {
     stopRelayPlayback();
     if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) {
-      SS.toast('Seu navegador não suporta o modo compatibilidade.');
+      SS.setStatus('navegador sem suporte', 'bad');
+      setPlaceholder('Não deu para conectar', 'Sua rede bloqueia a conexão direta e este navegador não suporta o modo compatibilidade. Tente pelo Chrome ou Edge no computador.');
       return;
     }
 
-    queue = [];
+    gotMedia = false;
+    relayEnd = 0;
+    relayEndAt = Date.now();
+    clearTimeout(relayTimer);
+    relayTimer = setTimeout(() => { if (relayOn && !gotMedia) restartRelay(); }, RELAY_TIMEOUT);
     mediaSource = new MediaSource();
     video.srcObject = null;
     video.src = URL.createObjectURL(mediaSource);
@@ -258,7 +292,29 @@
     }, { once: true });
   }
 
+  // O WebM e um fluxo continuo: se um pedaco se perde ou o player quebra, nao da
+  // para seguir do meio. O jeito e pedir uma gravacao nova, com cabecalho.
+  function restartRelay() {
+    const now = Date.now();
+    if (!relayOn) return;
+    // Reiniciar afeta todos que estao no relay: se nao resolve, insiste cada vez menos.
+    if (now - lastRelayRestart > 90000) relayRestartGap = 5000;
+    const wait = lastRelayRestart + relayRestartGap - now;
+    if (wait > 0) {
+      clearTimeout(relayTimer);
+      relayTimer = setTimeout(restartRelay, wait);
+      return;
+    }
+    lastRelayRestart = now;
+    relayRestartGap = Math.min(relayRestartGap * 2, 60000);
+    stopRelayPlayback();
+    conn.send({ t: 'relay-restart' });
+    clearTimeout(relayTimer);
+    relayTimer = setTimeout(() => { if (relayOn && !gotMedia) restartRelay(); }, RELAY_TIMEOUT);
+  }
+
   function stopRelayPlayback() {
+    clearTimeout(relayTimer);
     queue = [];
     sourceBuffer = null;
     if (mediaSource) {
@@ -270,10 +326,10 @@
   }
 
   function onChunk(buf) {
-    if (!relayOn) return;
+    if (!relayOn || !mediaSource) return;
     queue.push(buf);
-    // Se o player nao consegue acompanhar, larga o passado e segue o vivo.
-    if (queue.length > 80) queue.splice(0, queue.length - 40);
+    // Se o player nao consegue acompanhar, recomeca do vivo.
+    if (queue.length > 80) { restartRelay(); return; }
     pump();
   }
 
@@ -281,12 +337,12 @@
     if (!sourceBuffer || sourceBuffer.updating || !queue.length) return;
     if (!mediaSource || mediaSource.readyState !== 'open') return;
     try {
-      sourceBuffer.appendBuffer(queue.shift());
-      if (!gotMedia) { setMode('relay'); showVideo(); }
+      sourceBuffer.appendBuffer(queue[0]);
+      queue.shift();
     } catch (err) {
       // QuotaExceeded: limpa o que ja passou e tenta de novo no proximo ciclo.
       if (err && err.name === 'QuotaExceededError') trimBuffer(true);
-      else console.warn('append falhou', err);
+      else { console.warn('append falhou', err); restartRelay(); }
     }
   }
 
@@ -304,9 +360,13 @@
 
   // Mantem a reproducao colada no vivo (o buffer tende a acumular atraso).
   setInterval(() => {
-    if (!relayOn || !video.buffered.length) return;
-    const end = video.buffered.end(video.buffered.length - 1);
-    if (end - video.currentTime > 1.5) video.currentTime = end - 0.4;
+    if (!relayOn || !mediaSource || !video.buffered.length) return;
+    const lastRange = video.buffered.length - 1;
+    const end = video.buffered.end(lastRange);
+    if (end !== relayEnd) { relayEnd = end; relayEndAt = Date.now(); }
+    // O player engole dados corrompidos sem avisar; o sinal e o video nao avancar.
+    if (video.error || Date.now() - relayEndAt > 6000) { restartRelay(); return; }
+    if (end - video.currentTime > 1.5) video.currentTime = Math.max(end - 0.4, video.buffered.start(lastRange));
     if (video.paused) video.play().catch(() => {});
   }, 2000);
 
